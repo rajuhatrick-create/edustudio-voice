@@ -2,8 +2,10 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from functools import lru_cache
-import base64, binascii, importlib.util, json, mimetypes, os, re, shutil, subprocess, tempfile, threading
+import base64, binascii, importlib.util, json, mimetypes, os, re, secrets, shutil, subprocess, sys, tempfile, threading, time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, unquote
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).parent
 STATIC = ROOT / "static"
@@ -18,6 +20,9 @@ KOKORO_SAMPLE_RATE = 24000
 FORMULA_PAUSE_SECONDS = 1
 AUDIO_EDGE_FADE_SECONDS = 0.008
 MAX_AUDIO_UPLOAD = 20 * 1024 * 1024
+VOICE_WORKER_HOST, VOICE_WORKER_PORT = "127.0.0.1", int(os.environ.get("EDUSTUDIO_VOICE_WORKER_PORT", "8769"))
+VOICE_WORKER_ID = "edustudio-voice-worker-v1"
+VOICE_WORKER_TIMEOUT = 1800
 MIN_VOICE_REFERENCE_SECONDS = 5
 MAX_VOICE_REFERENCE_SECONDS = 30
 VOICE_REFERENCE_PATH = "media/studio/voices/custom-speaker.wav"
@@ -374,7 +379,7 @@ def validate_voice_reference_duration(duration):
     if duration < MIN_VOICE_REFERENCE_SECONDS or duration > MAX_VOICE_REFERENCE_SECONDS:
         raise ValueError("Use a clear, single-speaker voice sample between 5 and 30 seconds long.")
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
 def kokoro_pipeline(lang_code):
     os.environ.setdefault("HF_HOME", str(ROOT / "models" / "huggingface"))
     try:
@@ -439,6 +444,98 @@ def audio_tempo_for_pace(frame_count, sample_rate, word_count, pace_wpm):
     audio_seconds = frame_count / sample_rate
     target_seconds = word_count * 60 / pace_wpm
     return max(0.5, min(2.0, audio_seconds / target_seconds))
+
+def voice_worker_token():
+    token_file = ROOT / "models" / "voice-worker.token"
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with token_file.open("x", encoding="ascii") as stream:
+            stream.write(secrets.token_urlsafe(32))
+    except FileExistsError:
+        pass
+    token = token_file.read_text(encoding="ascii").strip()
+    if not token:
+        raise RuntimeError("The local voice-worker token is empty. Restart EduStudio to recreate it.")
+    return token
+
+def _voice_worker_urlopen(path, token, payload=None, timeout=3):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = Request(f"http://{VOICE_WORKER_HOST}:{VOICE_WORKER_PORT}{path}", data=data,
+                      headers={"X-EduStudio-Token": token, "Content-Type": "application/json"},
+                      method="POST" if data is not None else "GET")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        try:
+            message = json.loads(exc.read().decode("utf-8")).get("error", "")
+        except (ValueError, AttributeError):
+            message = ""
+        if exc.code == 403:
+            raise RuntimeError("The local voice-worker port is occupied by another process; no other process was changed.") from exc
+        raise RuntimeError(message or f"The local voice worker returned HTTP {exc.code}.") from exc
+    except URLError as exc:
+        raise ConnectionError("The local voice worker is not responding.") from exc
+
+def voice_worker_status():
+    token_file = ROOT / "models" / "voice-worker.token"
+    if not token_file.is_file():
+        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False}
+    try:
+        status = _voice_worker_urlopen("/health", token_file.read_text(encoding="ascii").strip(), timeout=0.5)
+    except (OSError, RuntimeError, ConnectionError, ValueError):
+        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False}
+    if status.get("worker") != VOICE_WORKER_ID:
+        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False}
+    return {"voice_worker_running": True,
+            "xtts_voice_loaded": bool(status.get("xtts_voice_loaded")),
+            "kokoro_voice_loaded": bool(status.get("kokoro_voice_loaded")),
+            "voice_worker_stage": str(status.get("stage", "Ready"))[:160]}
+
+def ensure_voice_worker():
+    ensure_dirs()
+    token = voice_worker_token()
+    try:
+        status = _voice_worker_urlopen("/health", token)
+    except ConnectionError:
+        status = None
+    if status:
+        if status.get("worker") != VOICE_WORKER_ID:
+            raise RuntimeError("The local voice-worker port is occupied by another process; no other process was changed.")
+        return token
+
+    environment = os.environ.copy()
+    environment["EDUSTUDIO_VOICE_WORKER_TOKEN"] = token
+    environment["EDUSTUDIO_VOICE_WORKER_PORT"] = str(VOICE_WORKER_PORT)
+    log_path = ROOT / "models" / "voice-worker.log"
+    creation_flags = subprocess.DETACHED_PROCESS if os.name == "nt" else 0
+    try:
+        with log_path.open("ab") as log:
+            process = subprocess.Popen([sys.executable, "-u", str(ROOT / "voice_model_worker.py")],
+                cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, close_fds=True, creationflags=creation_flags)
+    except OSError as exc:
+        raise RuntimeError(f"Could not start the persistent local voice worker: {exc}") from exc
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            status = _voice_worker_urlopen("/health", token)
+            if status.get("worker") == VOICE_WORKER_ID:
+                return token
+            raise RuntimeError("The local voice-worker port is occupied by another process; no other process was changed.")
+        except ConnectionError:
+            if process.poll() is not None:
+                break
+            time.sleep(0.2)
+    raise RuntimeError(f"The persistent local voice worker did not start. Check {log_path} for details.")
+
+def voice_worker_synthesize(text, wave, voice_settings):
+    token = ensure_voice_worker()
+    result = _voice_worker_urlopen("/synthesize", token,
+        {"text": str(text), "wave": str(Path(wave).resolve()), "voice_settings": voice_settings},
+        timeout=VOICE_WORKER_TIMEOUT)
+    return str(result.get("voice", "Local neural voice"))
 
 @lru_cache(maxsize=1)
 def xtts_pipeline():
@@ -517,6 +614,10 @@ def render_xtts_voice(text, wave, voice_settings):
     return "XTTS-v2 cloned voice"
 
 def render_voice(text, wave, voice_settings):
+    settings = clean_voice_settings(voice_settings)
+    return voice_worker_synthesize(text, wave, settings)
+
+def render_voice_local(text, wave, voice_settings):
     settings = clean_voice_settings(voice_settings)
     if settings["voice_engine"] == "xtts":
         return render_xtts_voice(text, wave, settings)
@@ -707,11 +808,15 @@ class Handler(BaseHTTPRequestHandler):
             ffmpeg = shutil.which("ffmpeg")
             voice_engine = bool(importlib.util.find_spec("kokoro") and importlib.util.find_spec("soundfile"))
             model_cache = ROOT / "models" / "huggingface" / "hub" / "models--hexgrad--Kokoro-82M" / "snapshots"
+            worker = voice_worker_status()
+            state = dict(STATE)
+            if str(worker.get("voice_worker_stage", "")).startswith("Loading local "):
+                state["stage"] = worker["voice_worker_stage"]
             return self.send_json(200, {"ffmpeg": bool(ffmpeg), "ffprobe": bool(shutil.which("ffprobe")),
                 "neural_voice_available": voice_engine,
                 "xtts_voice_available": all(importlib.util.find_spec(module) for module in ("TTS", "torch", "torchaudio", "torchcodec")),
                 "neural_voice_cached": model_cache.is_dir() and any(model_cache.iterdir()),
-                "renderer_version": RENDERER_VERSION, **STATE})
+                "renderer_version": RENDERER_VERSION, **state, **worker})
         if path == "/api/project": return self.send_json(200, load_project())
         if path.startswith("/media/"):
             target = (ROOT / unquote(path.lstrip("/"))).resolve()

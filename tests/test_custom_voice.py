@@ -93,6 +93,45 @@ class CustomVoiceTests(unittest.TestCase):
         self.assertEqual(" ".join(chunks).split(), text.split())
         self.assertTrue(all(len(chunk) <= 70 for chunk in chunks))
 
+    def test_voice_synthesis_uses_persistent_worker(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            reference = root / app.VOICE_REFERENCE_PATH
+            reference.parent.mkdir(parents=True)
+            reference.write_bytes(b"authorized test reference")
+            settings = {**app.default_voice_settings(), "voice_engine": "xtts",
+                        "speaker_path": app.VOICE_REFERENCE_PATH,
+                        "voice_permission_confirmed": True, "xtts_license_accepted": True}
+            target = root / "voice.wav"
+
+            with patch.object(app, "ROOT", root), \
+                    patch.object(app, "voice_worker_synthesize", return_value="persistent voice", create=True) as worker, \
+                    patch.object(app, "render_xtts_voice", return_value="process-local voice"):
+                cleaned_settings = app.clean_voice_settings(settings)
+                result = app.render_voice("A test sentence.", target, settings)
+
+            self.assertEqual(result, "persistent voice")
+            worker.assert_called_once_with("A test sentence.", target, cleaned_settings)
+
+    def test_voice_worker_token_is_stable_across_app_restarts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+
+            with patch.object(app, "ROOT", root):
+                first_token = app.voice_worker_token()
+                second_token = app.voice_worker_token()
+
+            self.assertEqual(first_token, second_token)
+            self.assertEqual((root / "models" / "voice-worker.token").read_text(encoding="ascii"), first_token)
+
+    def test_voice_worker_status_does_not_start_a_worker(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(app, "ROOT", Path(temp_dir)):
+            status = app.voice_worker_status()
+
+        self.assertFalse(status["voice_worker_running"])
+        self.assertFalse(status["xtts_voice_loaded"])
+        self.assertFalse(status["kokoro_voice_loaded"])
+
     def test_xtts_pacing_targets_selected_words_per_minute(self):
         self.assertAlmostEqual(app.audio_tempo_for_pace(24000 * 10, 24000, 30, 180), 1.0)
         self.assertAlmostEqual(app.audio_tempo_for_pace(24000 * 4, 24000, 12, 120), 2 / 3)

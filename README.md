@@ -6,7 +6,7 @@ EduStudio Scene Studio is a local website for turning a narration script and sce
 
 1. Install Python 3 and FFmpeg on this computer. FFmpeg is used for rendering, transitions, and uploaded voice-sample conversion.
 2. Double-click this folder's `start-edustudio.bat`. It creates an isolated Python environment and installs the speech runtimes once; the original EduStudio installation is unaffected.
-3. Open [http://127.0.0.1:8768](http://127.0.0.1:8768). The first XTTS voice preview/render downloads model files and can take several minutes on CPU; later generations reuse the local model.
+3. Open [http://127.0.0.1:8768](http://127.0.0.1:8768). The first voice preview/render loads the selected local model and may download its files; a background voice worker keeps it in memory when the website is stopped and restarted, so it is not loaded again during that Windows session.
 
 ## Make a video
 
@@ -25,3 +25,5 @@ XTTS-v2 uses the Coqui Public Model License, which restricts the model and its g
 ## Privacy and costs
 
 The app listens only on `127.0.0.1`. Scripts, collages, uploaded music, voice samples, and videos stay on this computer. Internet is needed to install dependencies and download speech-model files; narration text is never sent to a speech service. AI/API credits used: **0**. XTTS-v2 uses local CPU or CUDA when available and requires additional disk space.
+
+The voice worker stays running after closing or restarting the website so it can reuse the loaded model. A Windows restart, manually stopping the worker, or changing the Python environment ends that in-memory cache; the next voice use will load it again from the local model files.
