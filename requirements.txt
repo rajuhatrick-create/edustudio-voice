@@ -1,0 +1,4 @@
+kokoro==0.9.4
+soundfile==0.14.0
+coqui-tts[codec]==0.28.0
+torchaudio==2.11.1

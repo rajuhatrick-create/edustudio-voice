@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "edustudio-local-bridge",
+  "version": "1.0.0",
+  "description": "Read EduStudio chapter context and save a script locally from ChatGPT Desktop.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "EduStudio Local Bridge"
+      },
+      "requires_local_executor": true
+    }
+  }
+}

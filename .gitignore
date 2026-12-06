@@ -1,0 +1,26 @@
+# Local runtime and user data
+.venv/
+__pycache__/
+*.py[cod]
+data/
+media/
+models/
+.agents/
+
+# Local configuration and generated artifacts
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.wav
+*.mp3
+*.mp4
+*.ogg
+*.flac
+*.pt
+*.pth
+*.safetensors
+*.onnx

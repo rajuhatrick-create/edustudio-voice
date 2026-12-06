@@ -1,0 +1,25 @@
+# EduStudio Scene Studio
+
+EduStudio Scene Studio is a local website for turning a narration script and scene pictures into a video. Narration and rendering run on your computer, with **0 paid AI credits**. Use a built-in Kokoro voice or upload an authorized voice sample for local XTTS-v2 voice cloning.
+
+## Start
+
+1. Install Python 3 and FFmpeg on this computer. FFmpeg is used for rendering, transitions, and uploaded voice-sample conversion.
+2. Double-click this folder's `start-edustudio.bat`. It creates an isolated Python environment and installs the speech runtimes once; the original EduStudio installation is unaffected.
+3. Open [http://127.0.0.1:8768](http://127.0.0.1:8768). The first XTTS voice preview/render downloads model files and can take several minutes on CPU; later generations reuse the local model.
+
+## Make a video
+
+1. Choose a `.txt` or `.md` narration script and press **Import script**. Scripts with `SCENE 01 — Title (00:00 – 01:00)` headings and `PRESENTER:` lines are split into editable scenes and voice lines.
+2. Upload one storyboard collage. EduStudio detects divider lines, previews an even row and column grid, and cuts its panels into separate scene images in reading order. Adjust rows and columns when needed. On script re-import, an existing picture is retained only when both the scene ID and title still match, preventing a changed scene from inheriting the wrong image.
+3. Edit each scene's narration and visual direction. Use **Additional narration (optional)** to add scene-specific explanation without replacing the imported voice line; both narration fields are spoken with the same voice. You can add up to four extra source pictures to any scene.
+4. Open **Voice & audio** to choose a built-in voice or upload a clean 5–30 second recording. Confirm you have permission to use it and accept the model terms, then save the settings. That sample becomes the default narrator for the current video and future imported scripts in this copy. The app also supports a 135–140 words-per-minute pace, optional background music, automatic ducking, and one-second pauses around formulas. No sound effects are added.
+5. Press **Render episode**. Each scene gets a slow camera move. Between scenes, choose a 1.5-second smooth pixel blend or the original slide transition; either creates 36 locally rendered in-between frames from the neighboring storyboard images. Narration chunks are softly faded at their edges and joined as one lossless track before final encoding to avoid clicks and compressed-audio seams. The final MP4 is 720p and appears in the page and under `media/studio/lesson-video.mp4`.
+
+No scene pictures? The app can render a locally drawn title and direction card, but uploaded scene pictures make more useful visuals. Scene duration follows the narration length; a 15-minute episode generally needs about 2,050 words at 137 WPM, plus formula pauses. Pixel blending creates smooth transitions but does not synthesize new artwork or object-level character motion.
+
+XTTS-v2 uses the Coqui Public Model License, which restricts the model and its generated audio to non-commercial use. Review the [model card and license](https://huggingface.co/coqui/XTTS-v2) before enabling voice cloning. Uploaded voice samples stay in `media/studio/voices/custom-speaker.wav`; use **Remove uploaded voice & use built-in** to delete the saved sample.
+
+## Privacy and costs
+
+The app listens only on `127.0.0.1`. Scripts, collages, uploaded music, voice samples, and videos stay on this computer. Internet is needed to install dependencies and download speech-model files; narration text is never sent to a speech service. AI/API credits used: **0**. XTTS-v2 uses local CPU or CUDA when available and requires additional disk space.
