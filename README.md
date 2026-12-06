@@ -18,6 +18,8 @@ EduStudio Scene Studio is a local website for turning a narration script and sce
 
 No scene pictures? The app can render a locally drawn title and direction card, but uploaded scene pictures make more useful visuals. Scene duration follows the narration length; a 15-minute episode generally needs about 2,050 words at 137 WPM, plus formula pauses. Pixel blending creates smooth transitions but does not synthesize new artwork or object-level character motion.
 
+Use **New project** to clear the saved script, scene images, generated audio/video, and uploaded background music. Your saved narrator (including an uploaded voice sample) and downloaded speech models are kept.
+
 XTTS-v2 uses the Coqui Public Model License, which restricts the model and its generated audio to non-commercial use. Review the [model card and license](https://huggingface.co/coqui/XTTS-v2) before enabling voice cloning. Uploaded voice samples stay in `media/studio/voices/custom-speaker.wav`; use **Remove uploaded voice & use built-in** to delete the saved sample.
 
 ## Privacy and costs

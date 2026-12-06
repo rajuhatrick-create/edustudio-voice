@@ -11,7 +11,7 @@ DATA = ROOT / "data"
 MEDIA = ROOT / "media" / "studio"
 PROJECT = DATA / "project.json"
 HOST, PORT = "127.0.0.1", int(os.environ.get("EDUSTUDIO_PORT", "8766"))
-RENDERER_VERSION = 7
+RENDERER_VERSION = 8
 KOKORO_BASE_SPEED = 0.84
 KOKORO_BASE_WPM = 137.0
 KOKORO_SAMPLE_RATE = 24000
@@ -113,6 +113,34 @@ def save_project(project):
             "image_path": str(scene.get("image_path", ""))[:300]})
     PROJECT.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
     return clean
+
+def reset_project():
+    if not RENDER_LOCK.acquire(blocking=False):
+        raise RuntimeError("Wait for the current video render to finish before starting a new project.")
+    if not VOICE_LOCK.acquire(blocking=False):
+        RENDER_LOCK.release()
+        raise RuntimeError("Wait for voice generation to finish before starting a new project.")
+    try:
+        voice_settings = load_project().get("voice_settings", default_voice_settings())
+        voice_settings["ambient_path"] = ""
+        for folder in (MEDIA / "images", MEDIA / "segments"):
+            if folder.is_symlink():
+                folder.unlink()
+            elif folder.exists():
+                shutil.rmtree(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+        generated_files = [MEDIA / "voice-preview.wav", *MEDIA.glob("lesson-video*.mp4"),
+                           *MEDIA.glob("ambient-track.*")]
+        for path in generated_files:
+            if path.is_file() or path.is_symlink():
+                path.unlink(missing_ok=True)
+        project = blank_project()
+        project["voice_settings"] = voice_settings
+        STATE.update(rendering=False, stage="Ready", error="")
+        return save_project(project)
+    finally:
+        VOICE_LOCK.release()
+        RENDER_LOCK.release()
 
 def scene_narration_text(scene):
     parts = [str(scene.get(key, "")).strip() for key in ("narration", "extra_narration")]
@@ -705,6 +733,7 @@ class Handler(BaseHTTPRequestHandler):
         target = STATIC / ("index.html" if path == "/" else path.lstrip("/"))
         if not target.resolve().is_relative_to(STATIC.resolve()) or not target.is_file(): return self.send_json(404, {"error": "Not found."})
         raw = target.read_bytes(); self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
     def do_POST(self):
         try:
@@ -716,6 +745,7 @@ class Handler(BaseHTTPRequestHandler):
                 project = import_project(script, data.get("title", "Untitled lesson"), data.get("previous_scenes", []))
                 return self.send_json(200, {"project": project, "scene_count": len(project["scenes"])})
             if path == "/api/project": return self.send_json(200, {"project": save_project(data.get("project", {}))})
+            if path == "/api/reset": return self.send_json(200, {"project": reset_project()})
             if path == "/api/voice-preview":
                 raw_settings = data.get("voice_settings")
                 raw_settings = raw_settings if isinstance(raw_settings, dict) else {}

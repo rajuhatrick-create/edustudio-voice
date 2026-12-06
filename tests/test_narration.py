@@ -1,12 +1,73 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 
 
 class NarrationTests(unittest.TestCase):
+    def test_reset_starts_blank_project_and_preserves_uploaded_voice_and_models(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "data"
+            media = root / "media" / "studio"
+            images = media / "images"
+            segments = media / "segments"
+            voices = media / "voices"
+            models = root / "models" / "coqui"
+            data.mkdir(parents=True)
+            images.mkdir(parents=True)
+            segments.mkdir(parents=True)
+            voices.mkdir(parents=True)
+            models.mkdir(parents=True)
+            voice_sample = voices / "custom-speaker.wav"
+            voice_sample.write_bytes(b"voice")
+            (images / "scene.jpg").write_bytes(b"image")
+            (segments / "voice.wav").write_bytes(b"audio")
+            (media / "lesson-video.mp4").write_bytes(b"video")
+            (media / "lesson-video-finalized.mp4").write_bytes(b"video")
+            (media / "voice-preview.wav").write_bytes(b"audio")
+            (media / "ambient-track.mp3").write_bytes(b"music")
+            (models / "model.bin").write_bytes(b"model")
+            settings = {**app.default_voice_settings(), "voice_engine": "xtts",
+                        "speaker_path": app.VOICE_REFERENCE_PATH, "speaker_name": "Test narrator",
+                        "voice_permission_confirmed": True, "xtts_license_accepted": True,
+                        "ambient_path": "media/studio/ambient-track.mp3"}
+
+            with patch.multiple(app, ROOT=root, DATA=data, MEDIA=media, PROJECT=data / "project.json"):
+                app.save_project({"title": "Old episode", "script": "Old script",
+                                  "scenes": [{"id": "scene-1", "title": "Old scene"}],
+                                  "voice_settings": settings})
+
+                project = app.reset_project()
+
+                self.assertEqual(project["title"], "Untitled lesson")
+                self.assertEqual(project["script"], "")
+                self.assertEqual(project["scenes"], [])
+                self.assertEqual(project["voice_settings"]["voice_engine"], "xtts")
+                self.assertEqual(project["voice_settings"]["speaker_name"], "Test narrator")
+                self.assertEqual(project["voice_settings"]["speaker_path"], app.VOICE_REFERENCE_PATH)
+                self.assertEqual(project["voice_settings"]["ambient_path"], "")
+                self.assertEqual(list(images.iterdir()), [])
+                self.assertEqual(list(segments.iterdir()), [])
+                self.assertFalse((media / "lesson-video.mp4").exists())
+                self.assertFalse((media / "lesson-video-finalized.mp4").exists())
+                self.assertFalse((media / "voice-preview.wav").exists())
+                self.assertFalse((media / "ambient-track.mp3").exists())
+                self.assertTrue(voice_sample.exists())
+                self.assertTrue((models / "model.bin").exists())
+
+    def test_reset_is_rejected_while_video_is_rendering(self):
+        app.RENDER_LOCK.acquire()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "render"):
+                app.reset_project()
+        finally:
+            app.RENDER_LOCK.release()
+
     def test_extra_scene_narration_is_kept_with_primary_narration(self):
         self.assertEqual(app.scene_narration_text({
             "narration": "Explain the cell.",
