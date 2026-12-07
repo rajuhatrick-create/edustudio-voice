@@ -20,6 +20,12 @@ No scene pictures? The app can render a locally drawn title and direction card, 
 
 Use **New project** to clear the saved script, scene images, generated audio/video, and uploaded background music. Your saved narrator (including an uploaded voice sample) and downloaded speech models are kept.
 
+## ChatGPT Desktop: script and storyboard images
+
+The local plugin is in `plugins/edustudio-chatgpt`. Import that folder as a local plugin in ChatGPT Desktop and enable **EduStudio Local Bridge**. The plugin starts `server.py` with Python and lets ChatGPT read the current script and scene details, save an explicitly approved script, inspect a saved scene image, or attach a supplied JPEG/PNG/WebP image to a scene. To attach a ChatGPT-generated image, save it in your Windows `Downloads` folder and ask the bridge to attach it by filename. Images must be under 12 MB; replacing an existing image requires approval. This connection is limited to script and storyboard images—it cannot render videos or access narration and audio settings.
+
+The bridge reads and writes this copy's `data/project.json` and `media/studio/images` on this computer. The `mcp.json` uses a local stdio process; this is a local plugin workflow, not ChatGPT's **Add custom MCP server** form, which requires a remote HTTPS endpoint or secure tunnel. Python must be available as `python` to the desktop plugin process.
+
 XTTS-v2 uses the Coqui Public Model License, which restricts the model and its generated audio to non-commercial use. Review the [model card and license](https://huggingface.co/coqui/XTTS-v2) before enabling voice cloning. Uploaded voice samples stay in `media/studio/voices/custom-speaker.wav`; use **Remove uploaded voice & use built-in** to delete the saved sample.
 
 ## Privacy and costs

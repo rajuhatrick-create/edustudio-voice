@@ -1,144 +1,247 @@
-"""Local stdio MCP tools for the EduStudio ChatGPT desktop plugin."""
+"""Local stdio MCP tools for EduStudio scripts and storyboard images."""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
-import sqlite3
+import re
+import secrets
 import sys
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DB_PATH = PROJECT_ROOT / "data" / "edustudio.sqlite3"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import app
+
 PROTOCOL_VERSION = "2024-11-05"
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_IMAGE_BASE64_CHARS = ((MAX_IMAGE_BYTES + 2) // 3) * 4
+SCENE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,48}\Z")
 
 
-def database() -> sqlite3.Connection:
-    if not DB_PATH.is_file():
-        raise RuntimeError("EduStudio database not found. Start EduStudio once to initialize it.")
-    db = sqlite3.connect(DB_PATH)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    return db
+class ImageResult:
+    def __init__(self, data: bytes, mime_type: str, scene_id: str):
+        self.data = data
+        self.mime_type = mime_type
+        self.scene_id = scene_id
 
 
-def list_episodes(board_id: str = "cbse", class_number: int = 12) -> list[dict[str, Any]]:
-    if board_id not in {"cbse", "icse_isc", "tn_state"} or not 1 <= class_number <= 12:
-        raise ValueError("Choose CBSE, ICSE/ISC, or Tamil Nadu State Board, and a class from 1 to 12.")
-    with closing(database()) as db:
-        rows = db.execute(
-            """SELECT e.id AS episode_id, e.title AS chapter_title, e.status,
-                      s.name AS subject, s.board_id, s.class_number,
-                      c.chapter_number,
-                      EXISTS(SELECT 1 FROM episode_scripts x WHERE x.episode_id=e.id) AS has_script
-                 FROM episodes e
-                 JOIN chapters c ON c.id=e.chapter_id
-                 JOIN subjects s ON s.id=c.subject_id
-                WHERE s.board_id=? AND s.class_number=?
-                ORDER BY s.name,c.chapter_number""",
-            (board_id, class_number),
-        ).fetchall()
-        return [dict(row) for row in rows]
+def scene_for(project: dict[str, Any], scene_id: str) -> dict[str, Any]:
+    if not SCENE_ID_RE.fullmatch(scene_id):
+        raise ValueError("Choose a valid EduStudio scene ID.")
+    for scene in project.get("scenes", []):
+        if scene.get("id") == scene_id:
+            return scene
+    raise ValueError("Scene not found in the current EduStudio project.")
 
 
-def episode_context(episode_id: int) -> dict[str, Any]:
-    with closing(database()) as db:
-        row = db.execute(
-            """SELECT e.id AS episode_id,e.title AS chapter_title,e.status,
-                      s.name AS subject,s.board_id,s.class_number,c.chapter_number,c.source_note
-                 FROM episodes e JOIN chapters c ON c.id=e.chapter_id
-                 JOIN subjects s ON s.id=c.subject_id WHERE e.id=?""",
-            (episode_id,),
-        ).fetchone()
-        if row is None:
-            raise ValueError("Episode not found.")
-        return dict(row)
+def image_file(scene: dict[str, Any]) -> Path:
+    image_path = str(scene.get("image_path", ""))
+    if not image_path:
+        raise ValueError("This scene does not have a saved storyboard image.")
+    target = (app.ROOT / image_path).resolve()
+    image_dir = (app.MEDIA / "images").resolve()
+    if (not image_dir.is_relative_to(app.MEDIA.resolve()) or not target.is_relative_to(image_dir)
+            or not target.is_file()):
+        raise ValueError("The scene image is missing or is outside EduStudio image storage.")
+    if target.stat().st_size > MAX_IMAGE_BYTES:
+        raise ValueError("The scene image is larger than 12 MB and cannot be sent to ChatGPT.")
+    return target
 
 
-def save_script(episode_id: int, content: str) -> dict[str, Any]:
+def image_mime_type(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    raise ValueError("Use a valid JPEG, PNG, or WebP image.")
+
+
+def project_for_chatgpt() -> dict[str, Any]:
+    project = app.load_project()
+    scenes = []
+    for scene in project.get("scenes", []):
+        try:
+            saved_image = image_file(scene)
+            has_image = True
+            image_path = saved_image.relative_to(app.ROOT.resolve()).as_posix()
+        except (ValueError, OSError):
+            has_image = False
+            image_path = ""
+        scenes.append({
+            "id": scene.get("id", ""),
+            "title": scene.get("title", ""),
+            "narration": scene.get("narration", ""),
+            "extra_narration": scene.get("extra_narration", ""),
+            "visual_note": scene.get("visual_note", ""),
+            "has_image": has_image,
+            "image_path": image_path,
+        })
+    return {"title": project.get("title", "Untitled lesson"),
+            "script": project.get("script", ""), "scenes": scenes}
+
+
+def save_script(content: str, title: str | None = None) -> dict[str, Any]:
     content = content.strip()
-    if not content or len(content) > 100_000:
-        raise ValueError("Script must contain text and stay under 100,000 characters.")
-    with closing(database()) as db, db:
-        if not db.execute("SELECT 1 FROM episodes WHERE id=?", (episode_id,)).fetchone():
-            raise ValueError("Episode not found.")
-        db.execute(
-            """INSERT INTO episode_scripts(episode_id,content,version,generated_by)
-               VALUES(?,?,1,'external-chatgpt')
-               ON CONFLICT(episode_id) DO UPDATE SET
-                 content=excluded.content,
-                 version=episode_scripts.version+1,
-                 generated_at=CURRENT_TIMESTAMP,
-                 generated_by=excluded.generated_by""",
-            (episode_id, content),
-        )
-        db.execute(
-            """UPDATE stages SET status='complete',notes='Script supplied through ChatGPT local plugin; teacher review required.',
-               updated_at=CURRENT_TIMESTAMP WHERE episode_id=? AND stage='script'""",
-            (episode_id,),
-        )
-        db.execute(
-            "UPDATE episodes SET status='producing',updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (episode_id,),
-        )
-        db.execute(
-            "UPDATE quality_checks SET status='pending',evidence='',reviewed_at=NULL WHERE episode_id=?",
-            (episode_id,),
-        )
-        db.execute("DELETE FROM manual_publications WHERE episode_id=?", (episode_id,))
-        return {"episode_id": episode_id, "saved": True, "characters": len(content)}
+    if not content or len(content) > 200_000:
+        raise ValueError("Script must contain text and stay under 200,000 characters.")
+    current = app.load_project()
+    project = app.import_project(content, title or current.get("title", "Untitled lesson"),
+                                 current.get("scenes", []))
+    return {"saved": True, "title": project["title"], "characters": len(content),
+            "scene_count": len(project["scenes"]),
+            "scenes": [{"id": scene["id"], "title": scene["title"]} for scene in project["scenes"]]}
+
+
+def get_scene_image(scene_id: str) -> ImageResult:
+    scene = scene_for(app.load_project(), scene_id)
+    target = image_file(scene)
+    data = target.read_bytes()
+    return ImageResult(data, image_mime_type(data), scene_id)
+
+
+def save_scene_image(scene_id: str, image_base64: str, replace_existing: bool = False) -> dict[str, Any]:
+    if not isinstance(image_base64, str) or len(image_base64) > MAX_IMAGE_BASE64_CHARS:
+        raise ValueError("Storyboard images must be under 12 MB.")
+    try:
+        data = base64.b64decode(image_base64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("The storyboard image data is not valid base64.") from exc
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("Storyboard images must be non-empty and under 12 MB.")
+    mime_type = image_mime_type(data)
+    project = app.load_project()
+    scene = scene_for(project, scene_id)
+    if scene.get("image_path") and not replace_existing:
+        raise ValueError("This scene already has an image. Ask the user before replacing it.")
+
+    extension = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[mime_type]
+    image_dir = app.MEDIA / "images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    resolved_dir = image_dir.resolve()
+    if not resolved_dir.is_relative_to(app.MEDIA.resolve()):
+        raise ValueError("EduStudio image storage must stay inside the local media folder.")
+    target = resolved_dir / f"{scene_id}.{extension}"
+    temporary = resolved_dir / f".{scene_id}-{secrets.token_hex(8)}.tmp"
+    try:
+        temporary.write_bytes(data)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    scene["image_path"] = target.relative_to(app.ROOT.resolve()).as_posix()
+    app.save_project(project)
+    return {"saved": True, "scene_id": scene_id, "image_path": scene["image_path"],
+            "mime_type": mime_type, "bytes": len(data)}
+
+
+def attach_downloaded_image(scene_id: str, file_name: str, replace_existing: bool = False) -> dict[str, Any]:
+    if not isinstance(file_name, str) or Path(file_name).name != file_name or file_name in {".", ".."}:
+        raise ValueError("Choose an image by filename from your Downloads folder, not a path.")
+    extensions = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                  ".png": "image/png", ".webp": "image/webp"}
+    extension = Path(file_name).suffix.lower()
+    if extension not in extensions:
+        raise ValueError("Choose a JPEG, PNG, or WebP file from Downloads.")
+    downloads = (Path.home() / "Downloads").resolve()
+    source = (downloads / file_name).resolve()
+    if not source.is_relative_to(downloads) or not source.is_file():
+        raise ValueError("The named image was not found inside your Downloads folder.")
+    if source.stat().st_size > MAX_IMAGE_BYTES:
+        raise ValueError("Storyboard images must be under 12 MB.")
+    data = source.read_bytes()
+    if len(data) > MAX_IMAGE_BYTES or image_mime_type(data) != extensions[extension]:
+        raise ValueError("The downloaded file extension does not match a valid JPEG, PNG, or WebP image.")
+    return save_scene_image(scene_id, base64.b64encode(data).decode("ascii"), replace_existing)
 
 
 TOOLS = [
     {
-        "name": "edustudio_list_episodes",
-        "description": "List EduStudio chapter episodes for a board and class. Returns IDs so the user can choose an episode.",
+        "name": "edustudio_get_project",
+        "description": "Read the current EduStudio project script and scene text, visual notes, and storyboard-image availability. Read-only; does not render video or touch narration settings.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "board_id": {"type": "string", "enum": ["cbse", "icse_isc", "tn_state"], "default": "cbse"},
-                "class_number": {"type": "integer", "minimum": 1, "maximum": 12, "default": 12},
-            },
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
-    },
-    {
-        "name": "edustudio_get_episode_context",
-        "description": "Get the selected chapter title, subject, board, class, and syllabus source note for script drafting.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"episode_id": {"type": "integer", "minimum": 1}},
-            "required": ["episode_id"],
+            "properties": {},
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
     {
         "name": "edustudio_save_script",
-        "description": "Save a user-approved ChatGPT script into the chosen EduStudio episode. This overwrites the current script and resets quality checks; call only when the user explicitly asks to save it.",
+        "description": "Save a user-approved script into the current EduStudio project and split it into scenes using EduStudio's script importer. This replaces the current script; call only when the user explicitly asks to save it.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "episode_id": {"type": "integer", "minimum": 1},
-                "content": {"type": "string", "minLength": 1, "maxLength": 100000},
+                "content": {"type": "string", "minLength": 1, "maxLength": 200000},
+                "title": {"type": "string", "maxLength": 180},
             },
-            "required": ["episode_id", "content"],
+            "required": ["content"],
             "additionalProperties": False,
         },
-        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "edustudio_get_scene_image",
+        "description": "Read one saved storyboard image from the current EduStudio scene and return it as image content for ChatGPT to inspect. Reads only image files inside EduStudio media storage, up to 12 MB.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"scene_id": {"type": "string", "minLength": 1, "maxLength": 48}},
+            "required": ["scene_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "edustudio_save_scene_image",
+        "description": "Attach a user-provided JPEG, PNG, or WebP image (base64 encoded, under 12 MB) to a scene in the current EduStudio project. Replacing an existing scene image requires replace_existing=true and explicit user approval. Does not generate images or render video.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scene_id": {"type": "string", "minLength": 1, "maxLength": 48},
+                "image_base64": {"type": "string", "minLength": 1, "maxLength": MAX_IMAGE_BASE64_CHARS},
+                "replace_existing": {"type": "boolean", "default": False},
+            },
+            "required": ["scene_id", "image_base64"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "edustudio_attach_downloaded_image",
+        "description": "Attach a JPEG, PNG, or WebP file by filename from the user's Downloads folder to a current EduStudio scene. The source file is never moved or deleted and must be under 12 MB. Replacing an existing scene image requires replace_existing=true and explicit user approval.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scene_id": {"type": "string", "minLength": 1, "maxLength": 48},
+                "file_name": {"type": "string", "minLength": 1, "maxLength": 180},
+                "replace_existing": {"type": "boolean", "default": False},
+            },
+            "required": ["scene_id", "file_name"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
     },
 ]
 
 
 def call_tool(name: str, args: dict[str, Any]) -> Any:
-    if name == "edustudio_list_episodes":
-        return list_episodes(args.get("board_id", "cbse"), int(args.get("class_number", 12)))
-    if name == "edustudio_get_episode_context":
-        return episode_context(int(args["episode_id"]))
+    if name == "edustudio_get_project":
+        return project_for_chatgpt()
     if name == "edustudio_save_script":
-        return save_script(int(args["episode_id"]), str(args["content"]))
+        return save_script(str(args["content"]), args.get("title"))
+    if name == "edustudio_get_scene_image":
+        return get_scene_image(str(args["scene_id"]))
+    if name == "edustudio_save_scene_image":
+        return save_scene_image(str(args["scene_id"]), args["image_base64"],
+                                bool(args.get("replace_existing", False)))
+    if name == "edustudio_attach_downloaded_image":
+        return attach_downloaded_image(str(args["scene_id"]), str(args["file_name"]),
+                                       bool(args.get("replace_existing", False)))
     raise ValueError("Unknown EduStudio tool.")
 
 
@@ -161,7 +264,7 @@ def handle(message: dict[str, Any]) -> None:
         response(request_id, {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "edustudio-local", "version": "1.0.0"},
+            "serverInfo": {"name": "edustudio-local", "version": "2.0.0"},
         })
         return
     if method == "ping":
@@ -173,8 +276,15 @@ def handle(message: dict[str, Any]) -> None:
     if method == "tools/call":
         try:
             result = call_tool(str(params.get("name", "")), params.get("arguments") or {})
+            if isinstance(result, ImageResult):
+                response(request_id, {"content": [
+                    {"type": "text", "text": f"Storyboard image for scene {result.scene_id}."},
+                    {"type": "image", "data": base64.b64encode(result.data).decode("ascii"),
+                     "mimeType": result.mime_type},
+                ], "isError": False})
+                return
             response(request_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}], "isError": False})
-        except (ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
             response(request_id, {"content": [{"type": "text", "text": str(exc)}], "isError": True})
         return
     response(request_id, error={"code": -32601, "message": "Method not found"})
