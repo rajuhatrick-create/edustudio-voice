@@ -8,6 +8,12 @@ EduStudio Scene Studio is a local website for turning a narration script and sce
 2. Double-click this folder's `start-edustudio.bat`. It creates an isolated Python environment and installs the speech runtimes once; the original EduStudio installation is unaffected.
 3. Open [http://127.0.0.1:8768](http://127.0.0.1:8768). The first voice preview/render loads the selected local model and may download its files; a background voice worker keeps it in memory when the website is stopped and restarted, so it is not loaded again during that Windows session.
 
+## Updates
+
+Use **Check for updates** in the project controls to check the public EduStudio-Voice `main` branch and install an available fast-forward update. The updater installs the repository's pinned Python requirements and asks you to restart EduStudio; project data, generated media, uploaded voices, and downloaded models are kept. It refuses to update if the checkout has local/uncommitted changes or has diverged from GitHub rather than overwriting them.
+
+To automate checks, run `schedule-edustudio-updates.bat` once after starting EduStudio at least once. Windows Task Scheduler will check and install safe updates daily at 9:00 AM while you are signed in (or when the computer next becomes available). Results are appended to `update-check.log`; restart EduStudio after an update to load the new code.
+
 ## Make a video
 
 1. Choose a `.txt` or `.md` narration script and press **Import script**. Scripts with `SCENE 01 — Title (00:00 – 01:00)` headings and `PRESENTER:` lines are split into editable scenes and voice lines.

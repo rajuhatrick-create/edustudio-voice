@@ -6,6 +6,7 @@ data/
 media/
 models/
 .agents/
+update-check.log
 
 # Local configuration and generated artifacts
 .env

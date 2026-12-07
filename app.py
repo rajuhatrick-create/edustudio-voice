@@ -6,6 +6,7 @@ import base64, binascii, importlib.util, json, mimetypes, os, re, secrets, shuti
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, unquote
 from urllib.request import Request, urlopen
+import update_manager
 
 ROOT = Path(__file__).parent
 STATIC = ROOT / "static"
@@ -40,6 +41,7 @@ MUSIC_FORMATS = {
 VOICE_FORMATS = {**MUSIC_FORMATS, "wave": "wav"}
 RENDER_LOCK = threading.Lock()
 VOICE_LOCK = threading.Lock()
+UPDATE_LOCK = threading.Lock()
 STATE = {"rendering": False, "stage": "Ready", "error": ""}
 MAX_BODY = 40 * 1024 * 1024
 TRANSITION_SECONDS = 1.5
@@ -804,6 +806,11 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(size) or b"{}")
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/api/update/check":
+            try:
+                return self.send_json(200, update_manager.check_for_updates(ROOT))
+            except update_manager.UpdateError as exc:
+                return self.send_json(503, {"error": str(exc)[:900]})
         if path == "/api/status":
             ffmpeg = shutil.which("ffmpeg")
             voice_engine = bool(importlib.util.find_spec("kokoro") and importlib.util.find_spec("soundfile"))
@@ -844,6 +851,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = urlparse(self.path).path
             data = self.body()
+            if path == "/api/update/apply":
+                if RENDER_LOCK.locked() or VOICE_LOCK.locked():
+                    return self.send_json(409, {"error": "Wait until rendering and voice generation finish before updating."})
+                if not UPDATE_LOCK.acquire(blocking=False):
+                    return self.send_json(409, {"error": "An EduStudio update is already running."})
+                try:
+                    try:
+                        return self.send_json(200, update_manager.apply_updates(ROOT))
+                    except update_manager.UpdateError as exc:
+                        return self.send_json(409, {"error": str(exc)[:900]})
+                finally:
+                    UPDATE_LOCK.release()
             if path == "/api/import":
                 script = str(data.get("script", ""))
                 if not script.strip(): return self.send_json(400, {"error": "Choose a script file first."})
