@@ -136,7 +136,7 @@ echo Install FFmpeg from https://ffmpeg.org/download.html and add its bin folder
 exit /b 1
 
 :check_render_packages
-".venv\Scripts\python.exe" -c "import importlib.metadata as m, importlib.util as u, pathlib, sys; lines=[x.strip() for x in pathlib.Path('requirements.txt').read_text(encoding='utf-8').splitlines() if x.strip() and not x.lstrip().startswith('#')]; req=[(x.split('==',1)[0].split('[',1)[0],x.split('==',1)[1]) for x in lines if '==' in x]; ok=bool(lines) and len(req)==len(lines) and all(m.version(n)==v for n,v in req) and all(u.find_spec(n) for n in ('kokoro','soundfile','TTS','torch','torchaudio','torchcodec')); sys.exit(0 if ok else 1)" >nul 2>&1
+".venv\Scripts\python.exe" -c "import importlib.metadata as m, importlib.util as u, pathlib, sys; lines=[x.strip() for x in pathlib.Path('requirements.txt').read_text(encoding='utf-8').splitlines() if x.strip() and not x.lstrip().startswith('#')]; req=[(x.split('==',1)[0].split('[',1)[0],x.split('==',1)[1]) for x in lines if '==' in x]; ok=bool(lines) and len(req)==len(lines) and all(m.version(n)==v for n,v in req) and all(u.find_spec(n) for n in ('kokoro','soundfile','TTS','torch','torchaudio','torchcodec','qwen_tts')); sys.exit(0 if ok else 1)" >nul 2>&1
 exit /b %errorlevel%
 
 :stop_existing_studio

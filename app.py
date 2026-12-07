@@ -14,7 +14,7 @@ DATA = ROOT / "data"
 MEDIA = ROOT / "media" / "studio"
 PROJECT = DATA / "project.json"
 HOST, PORT = "127.0.0.1", int(os.environ.get("EDUSTUDIO_PORT", "8766"))
-RENDERER_VERSION = 8
+RENDERER_VERSION = 9
 KOKORO_BASE_SPEED = 0.84
 KOKORO_BASE_WPM = 137.0
 KOKORO_SAMPLE_RATE = 24000
@@ -27,6 +27,13 @@ VOICE_WORKER_TIMEOUT = 1800
 MIN_VOICE_REFERENCE_SECONDS = 5
 MAX_VOICE_REFERENCE_SECONDS = 30
 VOICE_REFERENCE_PATH = "media/studio/voices/custom-speaker.wav"
+VOICE_DESIGN_REFERENCE_TEXT = "Hello, and welcome to EduStudio. Today, we will explore a fascinating idea in science."
+VOICE_DESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+VOICE_CLONE_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+VOICE_DESIGN_PROMPT_MAX = 600
+_QWEN_MODEL = None
+_QWEN_MODEL_ID = ""
+_QWEN_CLONE_PROMPTS = {}
 VOICE_CHOICES = {
     "af_heart": {"label": "Warm presenter — American English", "lang_code": "a"},
     "af_bella": {"label": "Clear presenter — American English", "lang_code": "a"},
@@ -57,7 +64,16 @@ def default_voice_settings():
     return {"voice": "af_heart", "pace_wpm": 137, "ambient_enabled": True,
             "ambient_path": "", "music_volume": 0.12, "voice_engine": "kokoro",
             "speaker_path": "", "speaker_name": "", "voice_permission_confirmed": False,
-            "xtts_license_accepted": False}
+            "xtts_license_accepted": False, "voice_design_path": "",
+            "voice_design_prompt": "", "voice_design_name": "My prompt narrator"}
+
+def validate_voice_design_prompt(prompt):
+    prompt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(prompt)).strip()
+    if not prompt:
+        raise ValueError("Describe the voice you want to create.")
+    if len(prompt) > VOICE_DESIGN_PROMPT_MAX:
+        raise ValueError(f"Voice descriptions must be {VOICE_DESIGN_PROMPT_MAX} characters or fewer.")
+    return prompt
 
 def clean_voice_settings(settings):
     settings = settings if isinstance(settings, dict) else {}
@@ -82,14 +98,30 @@ def clean_voice_settings(settings):
     speaker_name = re.sub(r"[\r\n\x00-\x1f]", " ", str(settings.get("speaker_name", ""))).strip()[:100]
     voice_permission_confirmed = bool(settings.get("voice_permission_confirmed", False))
     xtts_license_accepted = bool(settings.get("xtts_license_accepted", False))
-    voice_engine = "xtts" if (settings.get("voice_engine") == "xtts" and speaker_path
-                               and voice_permission_confirmed and xtts_license_accepted) else "kokoro"
+    voice_design_path = str(settings.get("voice_design_path", "")).replace("\\", "/")
+    voice_design_file = (ROOT / voice_design_path).resolve()
+    if (not re.fullmatch(r"media/studio/voices/prompt-[a-f0-9]{16}\.wav", voice_design_path)
+            or not voice_design_file.is_file()
+            or not voice_design_file.is_relative_to((ROOT / "media" / "studio" / "voices").resolve())):
+        voice_design_path = ""
+    voice_design_prompt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(settings.get("voice_design_prompt", ""))).strip()[:VOICE_DESIGN_PROMPT_MAX]
+    voice_design_name = re.sub(r"[\r\n\x00-\x1f]", " ", str(settings.get("voice_design_name", "My prompt narrator"))).strip()[:100]
+    if not voice_design_name:
+        voice_design_name = "My prompt narrator"
+    if settings.get("voice_engine") == "qwen" and voice_design_path and voice_design_prompt:
+        voice_engine = "qwen"
+    elif (settings.get("voice_engine") == "xtts" and speaker_path
+          and voice_permission_confirmed and xtts_license_accepted):
+        voice_engine = "xtts"
+    else:
+        voice_engine = "kokoro"
     return {"voice": voice, "pace_wpm": pace,
             "ambient_enabled": bool(settings.get("ambient_enabled", True)),
             "ambient_path": ambient_path, "music_volume": round(volume, 3),
             "voice_engine": voice_engine, "speaker_path": speaker_path,
             "speaker_name": speaker_name, "voice_permission_confirmed": voice_permission_confirmed,
-            "xtts_license_accepted": xtts_license_accepted}
+            "xtts_license_accepted": xtts_license_accepted, "voice_design_path": voice_design_path,
+            "voice_design_prompt": voice_design_prompt, "voice_design_name": voice_design_name}
 
 def blank_project():
     return {"title": "Untitled lesson", "script": "", "scenes": [],
@@ -447,6 +479,161 @@ def audio_tempo_for_pace(frame_count, sample_rate, word_count, pace_wpm):
     target_seconds = word_count * 60 / pace_wpm
     return max(0.5, min(2.0, audio_seconds / target_seconds))
 
+def qwen_pipeline(model_id):
+    global _QWEN_MODEL, _QWEN_MODEL_ID
+    if _QWEN_MODEL is not None and _QWEN_MODEL_ID == model_id:
+        return _QWEN_MODEL
+    if _QWEN_MODEL is not None:
+        _QWEN_MODEL = None
+        _QWEN_MODEL_ID = ""
+        _QWEN_CLONE_PROMPTS.clear()
+        import gc
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+    os.environ.setdefault("HF_HOME", str(ROOT / "models" / "huggingface"))
+    try:
+        import torch
+        from qwen_tts import Qwen3TTSModel
+    except ImportError as exc:
+        raise RuntimeError("The local prompt-voice runtime is missing. Close EduStudio and reopen start-edustudio.bat to install it.") from exc
+    if torch.cuda.is_available():
+        device = "cuda:0"
+        try:
+            dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        except (AttributeError, RuntimeError):
+            dtype = torch.float16
+    else:
+        device, dtype = "cpu", torch.float32
+    try:
+        _QWEN_MODEL = Qwen3TTSModel.from_pretrained(model_id, device_map=device, dtype=dtype)
+    except Exception as exc:
+        raise RuntimeError(f"The local Qwen voice model could not load ({type(exc).__name__}). Check available memory, model download access, and models/voice-worker.log.") from exc
+    _QWEN_MODEL_ID = model_id
+    return _QWEN_MODEL
+
+def qwen_model_loaded():
+    return _QWEN_MODEL is not None
+
+def qwen_model_id():
+    return _QWEN_MODEL_ID
+
+def create_prompt_voice_local(prompt, target):
+    import numpy as np
+    import soundfile as sf
+
+    prompt = validate_voice_design_prompt(prompt)
+    target = Path(target).resolve()
+    voice_folder = (MEDIA / "voices").resolve()
+    if not target.is_relative_to(voice_folder) or not re.fullmatch(r"prompt-[a-f0-9]{16}\.wav", target.name):
+        raise ValueError("Generated voice samples must use a safe filename inside local voice storage.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with VOICE_LOCK:
+        try:
+            model = qwen_pipeline(VOICE_DESIGN_MODEL)
+            wavs, sample_rate = model.generate_voice_design(
+                text=VOICE_DESIGN_REFERENCE_TEXT, language="English", instruct=prompt)
+            samples = wavs[0] if isinstance(wavs, (list, tuple)) else wavs
+            if hasattr(samples, "detach"):
+                samples = samples.detach().cpu().numpy()
+            samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+            if not samples.size or not 8000 <= int(sample_rate) <= 96000:
+                raise RuntimeError("The local voice model returned an empty or invalid audio sample.")
+            sf.write(str(target), samples, int(sample_rate), subtype="PCM_16")
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
+    return {"voice_design_path": target.relative_to(ROOT).as_posix(),
+            "voice": "Qwen3-TTS prompt-designed voice"}
+
+def render_qwen_voice(text, wave, voice_settings):
+    import numpy as np
+    import soundfile as sf
+
+    settings = clean_voice_settings(voice_settings)
+    if settings["voice_engine"] != "qwen":
+        raise RuntimeError("Create and save a prompt-designed voice before using it.")
+    reference = (ROOT / settings["voice_design_path"]).resolve()
+    if not reference.is_file() or not reference.is_relative_to((MEDIA / "voices").resolve()):
+        raise RuntimeError("The saved prompt-designed voice sample is missing. Create the voice again.")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg is required to pace the prompt-designed voice.")
+    wave.parent.mkdir(parents=True, exist_ok=True)
+    with VOICE_LOCK:
+        model = qwen_pipeline(VOICE_CLONE_MODEL)
+        key = (str(reference), reference.stat().st_mtime_ns)
+        if key not in _QWEN_CLONE_PROMPTS:
+            _QWEN_CLONE_PROMPTS.clear()
+            _QWEN_CLONE_PROMPTS[key] = model.create_voice_clone_prompt(
+                ref_audio=str(reference), ref_text=VOICE_DESIGN_REFERENCE_TEXT)
+        clone_prompt = _QWEN_CLONE_PROMPTS[key]
+        with tempfile.TemporaryDirectory(prefix="qwen-pace-", dir=wave.parent) as temp_dir:
+            raw_wave = Path(temp_dir) / "speech.wav"
+            paced_wave = Path(temp_dir) / "paced-speech.wav"
+            pause_positions = []
+            word_count = 0
+            raw_frames = 0
+            sample_rate = None
+            raw = None
+            try:
+                for segment, is_formula in narration_segments(text):
+                    if is_formula:
+                        pause_positions.append(raw_frames)
+                    word_count += len(segment.split())
+                    for chunk in split_tts_text(segment, max_characters=400):
+                        results, generated_rate = model.generate_voice_clone(
+                            text=chunk, language="English", voice_clone_prompt=clone_prompt)
+                        samples = results[0] if isinstance(results, (list, tuple)) else results
+                        if hasattr(samples, "detach"):
+                            samples = samples.detach().cpu().numpy()
+                        samples = smooth_audio_chunk(samples, int(generated_rate))
+                        if not samples.size:
+                            continue
+                        if sample_rate is None:
+                            sample_rate = int(generated_rate)
+                            raw = sf.SoundFile(str(raw_wave), "w", samplerate=sample_rate,
+                                               channels=1, subtype="PCM_16")
+                        elif int(generated_rate) != sample_rate:
+                            raise RuntimeError("The local voice model changed sample rate during narration.")
+                        raw.write(samples)
+                        raw_frames += samples.size
+                    if is_formula:
+                        pause_positions.append(raw_frames)
+            finally:
+                if raw is not None:
+                    raw.close()
+            if not raw_frames or not sample_rate:
+                raise RuntimeError("The prompt-designed voice model returned no narration audio.")
+            tempo = audio_tempo_for_pace(raw_frames, sample_rate, word_count, settings["pace_wpm"])
+            run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw_wave),
+                 "-af", f"atempo={tempo:.5f}", "-ac", "1", "-ar", str(sample_rate),
+                 "-c:a", "pcm_s16le", str(paced_wave)], timeout=300)
+            with sf.SoundFile(str(paced_wave), "r") as source, \
+                    sf.SoundFile(str(wave), "w", samplerate=sample_rate, channels=1, subtype="PCM_16") as output:
+                paced_frames = source.frames
+                current_frame = 0
+                for raw_position in pause_positions:
+                    boundary = round(raw_position * paced_frames / raw_frames)
+                    boundary = max(current_frame, min(paced_frames, boundary))
+                    if boundary > current_frame:
+                        source.seek(current_frame)
+                        output.write(source.read(boundary - current_frame, dtype="float32"))
+                    output.write(np.zeros(FORMULA_PAUSE_SECONDS * sample_rate, dtype=np.float32))
+                    current_frame = boundary
+                if current_frame < paced_frames:
+                    source.seek(current_frame)
+                    while True:
+                        samples = source.read(65536, dtype="float32")
+                        if not len(samples):
+                            break
+                        output.write(samples)
+    return f"Qwen3-TTS designed voice — {settings['voice_design_name']}"
+
 def voice_worker_token():
     token_file = ROOT / "models" / "voice-worker.token"
     token_file.parent.mkdir(parents=True, exist_ok=True)
@@ -482,16 +669,21 @@ def _voice_worker_urlopen(path, token, payload=None, timeout=3):
 def voice_worker_status():
     token_file = ROOT / "models" / "voice-worker.token"
     if not token_file.is_file():
-        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False}
+        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False,
+                "qwen_voice_model_loaded": False, "prompt_voice_supported": False}
     try:
         status = _voice_worker_urlopen("/health", token_file.read_text(encoding="ascii").strip(), timeout=0.5)
     except (OSError, RuntimeError, ConnectionError, ValueError):
-        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False}
+        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False,
+                "qwen_voice_model_loaded": False, "prompt_voice_supported": False}
     if status.get("worker") != VOICE_WORKER_ID:
-        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False}
+        return {"voice_worker_running": False, "xtts_voice_loaded": False, "kokoro_voice_loaded": False,
+                "qwen_voice_model_loaded": False, "prompt_voice_supported": False}
     return {"voice_worker_running": True,
             "xtts_voice_loaded": bool(status.get("xtts_voice_loaded")),
             "kokoro_voice_loaded": bool(status.get("kokoro_voice_loaded")),
+            "qwen_voice_model_loaded": bool(status.get("qwen_voice_model_loaded")),
+            "prompt_voice_supported": bool(status.get("prompt_voice_supported")),
             "voice_worker_stage": str(status.get("stage", "Ready"))[:160]}
 
 def ensure_voice_worker():
@@ -538,6 +730,14 @@ def voice_worker_synthesize(text, wave, voice_settings):
         {"text": str(text), "wave": str(Path(wave).resolve()), "voice_settings": voice_settings},
         timeout=VOICE_WORKER_TIMEOUT)
     return str(result.get("voice", "Local neural voice"))
+
+def voice_worker_create_prompt_voice(prompt, target):
+    token = ensure_voice_worker()
+    status = _voice_worker_urlopen("/health", token)
+    if not status.get("prompt_voice_supported"):
+        return create_prompt_voice_local(prompt, target)
+    return _voice_worker_urlopen("/design", token,
+        {"prompt": prompt, "wave": str(Path(target).resolve())}, timeout=VOICE_WORKER_TIMEOUT)
 
 @lru_cache(maxsize=1)
 def xtts_pipeline():
@@ -617,12 +817,19 @@ def render_xtts_voice(text, wave, voice_settings):
 
 def render_voice(text, wave, voice_settings):
     settings = clean_voice_settings(voice_settings)
+    if settings["voice_engine"] == "qwen":
+        token = ensure_voice_worker()
+        status = _voice_worker_urlopen("/health", token)
+        if not status.get("prompt_voice_supported"):
+            return render_voice_local(text, wave, settings)
     return voice_worker_synthesize(text, wave, settings)
 
 def render_voice_local(text, wave, voice_settings):
     settings = clean_voice_settings(voice_settings)
     if settings["voice_engine"] == "xtts":
         return render_xtts_voice(text, wave, settings)
+    if settings["voice_engine"] == "qwen":
+        return render_qwen_voice(text, wave, settings)
     return render_kokoro_voice(text, wave, settings)
 
 def generate_ambient_music(target):
@@ -709,6 +916,10 @@ def render_video(transitions=True, transition_style=DEFAULT_TRANSITION_STYLE):
             if not all(importlib.util.find_spec(module) for module in ("TTS", "torch", "torchaudio", "torchcodec")):
                 raise RuntimeError("The local XTTS voice-cloning runtime is missing. Close EduStudio and reopen start-edustudio.bat to install it.")
             voice_mode = f"XTTS-v2 cloned voice — {voice_settings['speaker_name']}"
+        elif voice_settings["voice_engine"] == "qwen":
+            if not importlib.util.find_spec("qwen_tts"):
+                raise RuntimeError("The local prompt-voice runtime is missing. Close EduStudio and reopen start-edustudio.bat to install it.")
+            voice_mode = f"Qwen3-TTS designed voice — {voice_settings['voice_design_name']}"
         else:
             if not importlib.util.find_spec("kokoro"):
                 raise RuntimeError("The local Kokoro voice engine is missing. Close EduStudio and reopen start-edustudio.bat to install it.")
@@ -814,13 +1025,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             ffmpeg = shutil.which("ffmpeg")
             voice_engine = bool(importlib.util.find_spec("kokoro") and importlib.util.find_spec("soundfile"))
+            prompt_voice_engine = bool(importlib.util.find_spec("qwen_tts") and importlib.util.find_spec("torch"))
             model_cache = ROOT / "models" / "huggingface" / "hub" / "models--hexgrad--Kokoro-82M" / "snapshots"
             worker = voice_worker_status()
             state = dict(STATE)
-            if str(worker.get("voice_worker_stage", "")).startswith("Loading local "):
+            if str(worker.get("voice_worker_stage", "")).startswith(("Loading local ", "Synthesizing with the loaded local ")):
                 state["stage"] = worker["voice_worker_stage"]
             return self.send_json(200, {"ffmpeg": bool(ffmpeg), "ffprobe": bool(shutil.which("ffprobe")),
                 "neural_voice_available": voice_engine,
+                "prompt_voice_available": prompt_voice_engine,
                 "xtts_voice_available": all(importlib.util.find_spec(module) for module in ("TTS", "torch", "torchaudio", "torchcodec")),
                 "neural_voice_cached": model_cache.is_dir() and any(model_cache.iterdir()),
                 "renderer_version": RENDERER_VERSION, **state, **worker})
@@ -870,15 +1083,30 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"project": project, "scene_count": len(project["scenes"])})
             if path == "/api/project": return self.send_json(200, {"project": save_project(data.get("project", {}))})
             if path == "/api/reset": return self.send_json(200, {"project": reset_project()})
+            if path == "/api/voice-design":
+                if RENDER_LOCK.locked() or VOICE_LOCK.locked():
+                    return self.send_json(409, {"error": "Wait until rendering and voice generation finish before designing another voice."})
+                prompt = validate_voice_design_prompt(data.get("prompt", ""))
+                name = re.sub(r"[\r\n\x00-\x1f]", " ", str(data.get("name", "My prompt narrator"))).strip()[:100]
+                target = MEDIA / "voices" / f"prompt-{secrets.token_hex(8)}.wav"
+                created = voice_worker_create_prompt_voice(prompt, target)
+                return self.send_json(200, {**created, "voice_design_name": name or "My prompt narrator",
+                                            "voice_design_prompt": prompt})
             if path == "/api/voice-preview":
                 raw_settings = data.get("voice_settings")
                 raw_settings = raw_settings if isinstance(raw_settings, dict) else {}
                 settings = clean_voice_settings(raw_settings)
                 if raw_settings.get("voice_engine") == "xtts" and settings["voice_engine"] != "xtts":
                     return self.send_json(400, {"error": "Upload and save an authorized voice sample before previewing it."})
+                if raw_settings.get("voice_engine") == "qwen" and settings["voice_engine"] != "qwen":
+                    return self.send_json(400, {"error": "Create a prompt-designed voice before previewing it."})
                 preview = render_voice_preview(settings)
-                label = (f"XTTS-v2 cloned voice — {settings['speaker_name']}" if settings["voice_engine"] == "xtts"
-                         else VOICE_CHOICES[settings["voice"]]["label"])
+                if settings["voice_engine"] == "xtts":
+                    label = f"XTTS-v2 cloned voice — {settings['speaker_name']}"
+                elif settings["voice_engine"] == "qwen":
+                    label = f"Qwen3-TTS designed voice — {settings['voice_design_name']}"
+                else:
+                    label = VOICE_CHOICES[settings["voice"]]["label"]
                 return self.send_json(200, {"preview": "/media/studio/voice-preview.wav",
                                             "voice": label})
             if path == "/api/voice-reference":
